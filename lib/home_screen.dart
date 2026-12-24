@@ -11,6 +11,7 @@ import 'package:google_fonts/google_fonts.dart';
 // Conditional import: mobile implementation on Android/iOS, web stub in Chrome.
 import 'bluetooth_service_mobile.dart'
     if (dart.library.html) 'bluetooth_service_web.dart';
+import 'esp32_cam_view.dart';
 
 class LightColor {
   final String name;
@@ -60,33 +61,44 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   Timer? _speedTimer;
   String _lastCommand = "STOP"; // Track last command for hologram
 
-  // Animation Controllers
-  late AnimationController _scanController;
+  // ESP32-CAM State
+  bool _camModeOn = false;
+  String _camUrl = 'http://192.168.4.1:81/stream';
+  bool _camStreaming = true;
+  int _camRefreshKey = 0;
+
+  // Cached GoogleFonts styles to avoid per-build allocations
+  static final TextStyle _bebasTheStyle = GoogleFonts.bebasNeue(
+    color: const Color(0xFFFF2D00),
+    fontSize: 14,
+    letterSpacing: 2,
+  );
+  static final TextStyle _bebasTitleStyle = GoogleFonts.bebasNeue(
+    color: const Color(0xFFFF2D00),
+    fontSize: 36,
+    letterSpacing: -1,
+    height: 0.9,
+  );
 
   @override
   void initState() {
     super.initState();
-    _scanController = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 4),
-    )..repeat();
-    
+
     // Auto-connect attempt on startup
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _attemptAutoConnect();
     });
 
-    // Speed simulation timer
+    // Speed simulation timer — only triggers rebuild when speed actually changes
     _speedTimer = Timer.periodic(const Duration(milliseconds: 100), (timer) {
-      if (mounted) {
-        setState(() {
-          if (_speed < _targetSpeed) {
-            _speed = math.min(_speed + 5.0, _targetSpeed);
-          } else if (_speed > _targetSpeed) {
-            _speed = math.max(_speed - 10.0, _targetSpeed);
-          }
-        });
-      }
+      if (!mounted || _speed == _targetSpeed) return;
+      setState(() {
+        if (_speed < _targetSpeed) {
+          _speed = math.min(_speed + 5.0, _targetSpeed);
+        } else {
+          _speed = math.max(_speed - 10.0, _targetSpeed);
+        }
+      });
     });
   }
 
@@ -94,7 +106,6 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   void dispose() {
     isClosedByUser = true;
     _bt.dispose();
-    _scanController.dispose();
     _speedTimer?.cancel();
     _repeaterTimer?.cancel();
     super.dispose();
@@ -423,18 +434,20 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
           child: Row(
             children: [
               // SIDEBAR NAVIGATION
-              _buildSidebar(),
+              RepaintBoundary(child: _buildSidebar()),
               
-              // MAIN CONTENT AREA
+              // MAIN CONTENT AREA: SAME TOP BAR + NORMAL OR CAM SPLIT BODY
               Expanded(
                 child: Column(
                   children: [
                     _buildHeader(),
                     Expanded(
-                      child: Container(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: _buildCurrentLayout(),
-                      ),
+                      child: _camModeOn
+                          ? _buildCamModeLayout()
+                          : Container(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: _buildCurrentLayout(),
+                            ),
                     ),
                   ],
                 ),
@@ -508,15 +521,30 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
   Widget _buildHeader() {
     return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+      margin: EdgeInsets.symmetric(
+        horizontal: _camModeOn ? 14 : 16,
+        vertical: _camModeOn ? 10 : 8,
+      ),
+      padding: EdgeInsets.symmetric(
+        horizontal: _camModeOn ? 16 : 20,
+        vertical: _camModeOn ? 8 : 12,
+      ),
       decoration: BoxDecoration(
-        color: _cardBg,
+        color: _camModeOn ? _cardBg.withOpacity(0.55) : _cardBg,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: _cardBorder, width: 0.5),
-        boxShadow: [
-          BoxShadow(color: Colors.black.withOpacity(0.25), blurRadius: 10, offset: const Offset(0, 3)),
-        ],
+        border: Border.all(
+          color: _camModeOn ? Colors.white.withOpacity(0.12) : _cardBorder,
+          width: _camModeOn ? 0.8 : 0.5,
+        ),
+        boxShadow: _camModeOn
+            ? null
+            : [
+                BoxShadow(
+                  color: Colors.black.withOpacity(0.25),
+                  blurRadius: 10,
+                  offset: const Offset(0, 3),
+                ),
+              ],
       ),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -543,23 +571,14 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                          fit: BoxFit.scaleDown,
                          child: Text(
                           "THE",
-                          style: GoogleFonts.bebasNeue(
-                            color: const Color(0xFFFF2D00),
-                            fontSize: 14,
-                            letterSpacing: 2,
-                          ),
+                          style: _bebasTheStyle,
                         ),
                        ),
                         FittedBox(
                           fit: BoxFit.scaleDown,
                           child: Text(
                             "BATMOBILE",
-                            style: GoogleFonts.bebasNeue(
-                              color: const Color(0xFFFF2D00),
-                              fontSize: 36,
-                              letterSpacing: -1,
-                              height: 0.9,
-                            ),
+                            style: _bebasTitleStyle,
                           ),
                         ),
                      ],
@@ -569,19 +588,28 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             ),
           ),
           Flexible(
-            flex: 3,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                Flexible(
-                  child: RobotHologram(
-                    activeCommand: _lastCommand,
-                    accentColor: _tacticalAmber,
-                  ),
+            flex: 4,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                // Separate CAM toggle pill
+                _buildCamTogglePill(),
+                if (_camModeOn) ...[
+                  const SizedBox(width: 10),
+                  _buildCamControlsPill(),
+                ],
+                const SizedBox(width: 12),
+                RobotHologram(
+                  activeCommand: _lastCommand,
+                  accentColor: _tacticalAmber,
                 ),
-                const SizedBox(width: 20),
+                const SizedBox(width: 12),
                 _buildStatusPill(Icons.battery_charging_full, "98%", color: _tacticalAmber),
-                const SizedBox(width: 16),
+                const SizedBox(width: 12),
                 InteractivePowerButton(
                    isConnected: isConnected,
                    onTap: _handleBluetoothConnection,
@@ -590,6 +618,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                 ),
               ],
             ),
+            ),
           ),
         ],
       ),
@@ -597,11 +626,362 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   }
 
 
+  Widget _buildCamModeLayout() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // CAMERA BOX (aligned with header left edge & sidebar bottom)
+          Expanded(
+            flex: 4,
+            child: RepaintBoundary(
+              child: Container(
+                decoration: BoxDecoration(
+                  color: Colors.black,
+                  borderRadius: BorderRadius.circular(24),
+                  border: Border.all(
+                    color: _tacticalAmber.withOpacity(0.75),
+                    width: 1.5,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withOpacity(0.45),
+                      blurRadius: 16,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(22.5),
+                  child: Esp32CamView(
+                    key: ValueKey('$_camUrl-$_camRefreshKey'),
+                    streamUrl: _camUrl,
+                    isStreaming: _camStreaming,
+                    accentColor: _tacticalAmber,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          // ALL TAB CONTROLS ON THE RIGHT (aligned with header right edge)
+          Expanded(
+            flex: 7,
+            child: _buildCurrentLayout(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCamTogglePill() {
+    return GestureDetector(
+      onTap: () => setState(() {
+        _camModeOn = !_camModeOn;
+        if (_camModeOn) _camStreaming = true;
+      }),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: _camModeOn
+              ? _tacticalAmber.withOpacity(0.18)
+              : Colors.black.withOpacity(0.35),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: _camModeOn
+                ? _tacticalAmber.withOpacity(0.6)
+                : Colors.white.withOpacity(0.1),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                color: _camModeOn && _camStreaming ? _redAccent : Colors.white24,
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Icon(
+              _camModeOn ? Icons.videocam : Icons.videocam_outlined,
+              color: _camModeOn ? _tacticalAmber : Colors.white54,
+              size: 16,
+            ),
+            const SizedBox(width: 5),
+            Text(
+              'CAM',
+              style: TextStyle(
+                color: _camModeOn ? _tacticalAmber : Colors.white54,
+                fontSize: 10,
+                fontWeight: FontWeight.bold,
+                letterSpacing: 1,
+              ),
+            ),
+            const SizedBox(width: 8),
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              width: 34,
+              height: 18,
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(12),
+                color: _camModeOn ? _tacticalAmber : Colors.white12,
+              ),
+              child: AnimatedAlign(
+                duration: const Duration(milliseconds: 200),
+                alignment:
+                    _camModeOn ? Alignment.centerRight : Alignment.centerLeft,
+                child: Container(
+                  width: 14,
+                  height: 14,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: _camModeOn ? Colors.black : Colors.white54,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCamControlsPill() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.35),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.white.withOpacity(0.1)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            tooltip: 'Wi-Fi / Camera Setup',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            icon: Icon(Icons.wifi, color: _tacticalAmber, size: 17),
+            onPressed: _showCameraSettingsDialog,
+          ),
+          IconButton(
+            tooltip: _camStreaming ? 'Pause stream' : 'Resume stream',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            icon: Icon(
+              _camStreaming ? Icons.pause_circle_outline : Icons.play_circle_outline,
+              color: Colors.white70,
+              size: 17,
+            ),
+            onPressed: () => setState(() => _camStreaming = !_camStreaming),
+          ),
+          IconButton(
+            tooltip: 'Reconnect stream',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            icon: const Icon(Icons.refresh, color: Colors.white70, size: 17),
+            onPressed: () => setState(() {
+              _camStreaming = true;
+              _camRefreshKey++;
+            }),
+          ),
+          IconButton(
+            tooltip: 'Camera URL',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            icon: Icon(Icons.settings, color: _tacticalAmber, size: 17),
+            onPressed: _showCameraSettingsDialog,
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildCurrentLayout() {
     switch (_currentMode) {
       case 1: return _buildNeckLayout();
       case 2: return _buildHandLayout();
       default: return _buildDrivingLayout();
+    }
+  }
+
+  Widget _buildCameraPanel() {
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 8),
+      decoration: BoxDecoration(
+        color: _cardBg,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: _cardBorder, width: 1),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.35),
+            blurRadius: 14,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        children: [
+          // Camera Header Bar
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Row(
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: _camStreaming ? _redAccent : Colors.white24,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'ESP32-CAM',
+                    style: TextStyle(
+                      color: _tacticalAmber,
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 1.4,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                IconButton(
+                  tooltip: _camStreaming ? 'Pause stream' : 'Resume stream',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  icon: Icon(
+                    _camStreaming ? Icons.pause_circle_outline : Icons.play_circle_outline,
+                    color: Colors.white70,
+                    size: 18,
+                  ),
+                  onPressed: () => setState(() => _camStreaming = !_camStreaming),
+                ),
+                IconButton(
+                  tooltip: 'Reconnect stream',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  icon: const Icon(Icons.refresh, color: Colors.white70, size: 18),
+                  onPressed: () => setState(() {
+                    _camStreaming = true;
+                    _camRefreshKey++;
+                  }),
+                ),
+                IconButton(
+                  tooltip: 'Camera URL',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  icon: Icon(Icons.settings, color: _tacticalAmber, size: 18),
+                  onPressed: _showCameraSettingsDialog,
+                ),
+              ],
+            ),
+          ),
+          // Camera Stream Viewport
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(16),
+                child: Container(
+                  color: Colors.black,
+                  child: Esp32CamView(
+                    key: ValueKey('$_camUrl-$_camRefreshKey'),
+                    streamUrl: _camUrl,
+                    isStreaming: _camStreaming,
+                    accentColor: _tacticalAmber,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showCameraSettingsDialog() async {
+    final controller = TextEditingController(text: _camUrl);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 10, 24, 0),
+          child: Material(
+            color: _cardBg,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+              side: BorderSide(color: _tacticalAmber.withValues(alpha: 0.45), width: 1),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              child: Row(
+                children: [
+                  Icon(Icons.videocam, color: _tacticalAmber, size: 18),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: TextField(
+                      controller: controller,
+                      autofocus: true,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      keyboardType: TextInputType.url,
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (val) => Navigator.of(ctx).pop(val.trim()),
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        hintText: 'http://192.168.4.1:81/stream',
+                        hintStyle: const TextStyle(color: Colors.white24),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: _cardBorder),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: _tacticalAmber),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    child: Text('CANCEL', style: TextStyle(color: _redAccent, fontSize: 12)),
+                  ),
+                  ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: _tacticalAmber,
+                      foregroundColor: Colors.black,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    ),
+                    onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
+                    child: const Text('CONNECT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (result != null && result.isNotEmpty) {
+      setState(() {
+        _camUrl = result;
+        _camStreaming = true;
+        _camRefreshKey++;
+      });
     }
   }
 
@@ -614,17 +994,21 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         double w = constraints.maxWidth;
         
         // Increase capsule size slightly as requested
-        double dpadHeight = math.min(h * 0.82, 280.0);
-        double dpadWidth = dpadHeight * 2.2; 
+        double dpadHeight = math.min(h * (_camModeOn ? 0.94 : 0.82), _camModeOn ? 320.0 : 280.0);
+        double ratio = _camModeOn ? 1.7 : 2.2;
+        double dpadWidth = dpadHeight * ratio; 
         
         // Clamp width if needed
-        if (dpadWidth > w * 0.7) {
-          dpadWidth = w * 0.7;
-          dpadHeight = dpadWidth / 2.2;
+        double maxW = w * (_camModeOn ? 0.78 : 0.7);
+        if (dpadWidth > maxW) {
+          dpadWidth = maxW;
+          dpadHeight = dpadWidth / ratio;
         }
 
         return Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          mainAxisAlignment: _camModeOn
+              ? MainAxisAlignment.spaceBetween
+              : MainAxisAlignment.spaceEvenly,
           crossAxisAlignment: CrossAxisAlignment.start, // Changed from center to push everything up
           children: [
             // LEFT GROUP: Lights 
@@ -665,9 +1049,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
             // CENTER GROUP: Driving Control (Capsule)
             Flexible(
-              flex: 4,
+              flex: _camModeOn ? 3 : 4,
               child: Align(
-                alignment: Alignment.center, // Centered
+                alignment: _camModeOn ? Alignment.centerRight : Alignment.center,
                 child: _buildDPadControl(
                   onUp: () => _startSending('F'),
                   onDown: () => _startSending('B'),
@@ -679,10 +1063,11 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
               ),
             ),
 
-            const Flexible(
-              flex: 1,
-              child: SizedBox(width: 10),
-            ),
+            if (!_camModeOn)
+              const Flexible(
+                flex: 1,
+                child: SizedBox(width: 10),
+              ),
           ],
         );
       },
@@ -951,11 +1336,21 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(32),
-              color: _tacticalDarkGrey,
-              border: Border.all(color: _cardBorder, width: 0.5),
-              boxShadow: [
-                BoxShadow(color: Colors.black.withOpacity(0.5), blurRadius: 20, spreadRadius: 2, offset: const Offset(0, 6)),
-              ],
+              color: _camModeOn ? _tacticalDarkGrey.withOpacity(0.45) : _tacticalDarkGrey,
+              border: Border.all(
+                color: _camModeOn ? Colors.white.withOpacity(0.15) : _cardBorder,
+                width: _camModeOn ? 0.8 : 0.5,
+              ),
+              boxShadow: _camModeOn
+                  ? null
+                  : [
+                      BoxShadow(
+                        color: Colors.black.withOpacity(0.5),
+                        blurRadius: 20,
+                        spreadRadius: 2,
+                        offset: const Offset(0, 6),
+                      ),
+                    ],
             ),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.spaceEvenly, // Distribute rows evenly
@@ -1088,9 +1483,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     double size = 280, // Height
   }) {
     double h = size;
-    double w = h * 1.9; // Decreased capsule width
-    // Maximize button area within the capsule
-    double buttonSize = h * 0.55; // Huge increase from 0.42
+    double w = h * (_camModeOn ? 1.65 : 1.9);
+    // Keep top+bottom <= 0.88*h so FWD and REV never overlap
+    double buttonSize = h * 0.44;
     double centerSize = h * 0.22;
     
     return SizedBox(
@@ -1105,20 +1500,28 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             width: w,
             height: h,
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(40), // Smoother pill shape
+              borderRadius: BorderRadius.circular(24), // Matches header & camera box radius
               color: _tacticalDarkGrey,
-              border: Border.all(color: _cardBorder, width: 0.5),
+              border: Border.all(
+                color: _camModeOn ? _tacticalAmber.withOpacity(0.4) : _cardBorder,
+                width: _camModeOn ? 1.0 : 0.5,
+              ),
               boxShadow: [
-                BoxShadow(color: Colors.black.withOpacity(0.5), blurRadius: 20, spreadRadius: 2, offset: const Offset(0, 5)),
+                BoxShadow(
+                  color: Colors.black.withOpacity(0.5),
+                  blurRadius: 20,
+                  spreadRadius: 2,
+                  offset: const Offset(0, 5),
+                ),
               ],
             ),
           ),
           
-          // Re-aligned buttons for perfect centering in the capsule
-          Positioned(top: 0, child: _buildDPadBtn(upLabel, Icons.arrow_upward, onUp, onUpRelease, size: buttonSize)),
-          Positioned(bottom: 0, child: _buildDPadBtn(downLabel, Icons.arrow_downward, onDown, onDownRelease, size: buttonSize)),
-          Positioned(left: 0, child: _buildDPadBtn(leftLabel, Icons.arrow_back, onLeft, onLeftRelease, size: buttonSize)),
-          Positioned(right: 0, child: _buildDPadBtn(rightLabel, Icons.arrow_forward, onRight, onRightRelease, size: buttonSize)),
+          // Evenly aligned buttons inside the capsule border with zero overlap
+          Positioned(top: 6, child: _buildDPadBtn(upLabel, Icons.arrow_upward, onUp, onUpRelease, size: buttonSize)),
+          Positioned(bottom: 6, child: _buildDPadBtn(downLabel, Icons.arrow_downward, onDown, onDownRelease, size: buttonSize)),
+          Positioned(left: 16, child: _buildDPadBtn(leftLabel, Icons.arrow_back, onLeft, onLeftRelease, size: buttonSize)),
+          Positioned(right: 16, child: _buildDPadBtn(rightLabel, Icons.arrow_forward, onRight, onRightRelease, size: buttonSize)),
 
           // Center removed to maximize space
         ],
@@ -1368,13 +1771,14 @@ class _TacticalCircularControlState extends State<TacticalCircularControl> {
           diameter = diameter.clamp(14, 120); // increased base clamping
           
           double innerRingDiameter = diameter * 0.85; // tighter inner ring
-          double buttonDiameter = diameter * 0.65; // Much larger button core (was 0.55)
-          double iconSize = buttonDiameter * 0.65; // slightly larger icon rel to button
+          double buttonDiameter = diameter * 0.72; // Bold circle without overflowing box
+          double iconSize = buttonDiameter * 0.58;
 
           return Container(
             constraints: constraints,
             child: Column(
-              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.max,
               children: [
                 FittedBox(
                   fit: BoxFit.contain,
@@ -1682,47 +2086,42 @@ class _RobotHologramState extends State<RobotHologram> with TickerProviderStateM
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: Listenable.merge([_pulseAnimation, _rotationController]),
-      builder: (context, child) {
-        return Container(
-          width: 120, // Reduced from 160
-          height: 120, // Reduced from 160
-          decoration: BoxDecoration(
-            color: Colors.black.withOpacity(0.5),
-            shape: BoxShape.circle,
-            border: Border.all(color: widget.accentColor.withOpacity(0.1)),
-            boxShadow: [
-              BoxShadow(
-                color: widget.accentColor.withOpacity(0.04 * _pulseAnimation.value),
-                blurRadius: 40,
-                spreadRadius: 5,
-              )
-            ],
-          ),
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              // SCHEMATIC BACKGROUND
-              _buildHighTechGrid(),
-              
-              // BATMAN SCHEMATIC (High-Fidelity 3D)
-              CustomPaint(
-                size: const Size(80, 100), // Reduced from 110, 130
-                painter: BatmanSchematicPainter(
-                  accentColor: widget.accentColor,
-                  activeCommand: widget.activeCommand,
-                  pulseValue: _pulseAnimation.value,
-                  rotationValue: _rotationController.value,
-                ),
-              ),
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: Listenable.merge([_pulseAnimation, _rotationController]),
+        builder: (context, child) {
+          return Container(
+            width: 120,
+            height: 120,
+            decoration: BoxDecoration(
+              color: Colors.black.withOpacity(0.5),
+              shape: BoxShape.circle,
+              border: Border.all(color: widget.accentColor.withOpacity(0.1)),
+            ),
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                // SCHEMATIC BACKGROUND
+                _buildHighTechGrid(),
 
-              // SCANLINE
-              _buildUltraSubtleScanline(),
-            ],
-          ),
-        );
-      },
+                // BATMAN SCHEMATIC (High-Fidelity 3D)
+                CustomPaint(
+                  size: const Size(80, 100),
+                  painter: BatmanSchematicPainter(
+                    accentColor: widget.accentColor,
+                    activeCommand: widget.activeCommand,
+                    pulseValue: _pulseAnimation.value,
+                    rotationValue: _rotationController.value,
+                  ),
+                ),
+
+                // SCANLINE
+                _buildUltraSubtleScanline(),
+              ],
+            ),
+          );
+        },
+      ),
     );
   }
 
@@ -1832,7 +2231,7 @@ class BatmanSchematicPainter extends CustomPainter {
 
     final techPaint = Paint()..color = accentColor.withOpacity(0.3)..style = PaintingStyle.stroke..strokeWidth = 0.5;
     final meshPaint = Paint()..color = accentColor.withOpacity(0.12)..style = PaintingStyle.stroke..strokeWidth = 0.2;
-    final glowPaint = Paint()..color = accentColor..style = PaintingStyle.stroke..strokeWidth = 1.0..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2);
+    final glowPaint = Paint()..color = accentColor..style = PaintingStyle.stroke..strokeWidth = 1.2;
     final fillPaint = Paint()..color = accentColor.withOpacity(0.05)..style = PaintingStyle.fill;
 
     void drawMeshBox(double x, double y, double z, double w, double h, double d, {bool internal = false}) {

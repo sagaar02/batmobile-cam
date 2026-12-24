@@ -26,6 +26,7 @@ android {
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
         targetSdk = 36
+        multiDexEnabled = true
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
@@ -45,8 +46,7 @@ flutter {
 
 configurations.all {
     resolutionStrategy {
-        force("androidx.core:core-ktx:1.9.0")
-        // Force the core version to something that is compatible with the flutter bluetooth plugin to fix lStar attributes
-        force("androidx.core:core:1.9.0")
+        force("androidx.core:core-ktx:1.13.1")
+        force("androidx.core:core:1.13.1")
     }
 }
